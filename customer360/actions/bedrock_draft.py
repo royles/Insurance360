@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
-import re
 
+from customer360.agent.json_parse import load_first_json_object
 from customer360.agent.locale import draft_language_instruction
-from customer360.llm.response_text import strip_reasoning
 from customer360.llm.router import invoke_text
 
 ACTION_DRAFT_SYSTEM_BASE = """## Role
@@ -55,32 +54,8 @@ def build_draft_system_prompt(
     )
 
 
-def _load_first_json_object(text: str) -> dict:
-    """Parse the first JSON object; tolerate trailing prose or a second JSON blob."""
-    stripped = strip_reasoning(text)
-    if stripped.startswith("```"):
-        stripped = re.sub(r"^```(?:json)?\s*", "", stripped)
-        stripped = re.sub(r"\s*```$", "", stripped.strip())
-    try:
-        data, _end = json.JSONDecoder().raw_decode(stripped)
-    except json.JSONDecodeError as exc:
-        start = stripped.find("{")
-        if start < 0:
-            raise ValueError("Model did not return JSON for the draft") from exc
-        try:
-            data, _end = json.JSONDecoder().raw_decode(stripped[start:])
-        except json.JSONDecodeError:
-            match = re.search(r"\{[\s\S]*\}", stripped)
-            if not match:
-                raise ValueError("Model did not return JSON for the draft") from exc
-            data, _end = json.JSONDecoder().raw_decode(match.group(0))
-    if not isinstance(data, dict):
-        raise ValueError("Draft JSON must be an object")
-    return data
-
-
 def _parse_draft_json(text: str) -> dict:
-    data = _load_first_json_object(text)
+    data = load_first_json_object(text)
     channel = str(data.get("channel", "")).strip().lower()
     if channel not in ("email", "sms", "call"):
         raise ValueError(f"Invalid channel in draft JSON: {channel!r}")
