@@ -2,22 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import re
+
+from customer360.llm.response_text import extract_json_object
 
 
 def parse_insight_json(text: str) -> dict:
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        stripped = re.sub(r"^```(?:json)?\s*", "", stripped)
-        stripped = re.sub(r"\s*```$", "", stripped)
-    try:
-        data = json.loads(stripped)
-    except json.JSONDecodeError as exc:
-        match = re.search(r"\{[\s\S]*\}", stripped)
-        if not match:
-            raise ValueError("Model did not return JSON") from exc
-        data = json.loads(match.group(0))
+    data = extract_json_object(text)
 
     preamble = str(data.get("preamble", "")).strip()
     summary = str(data.get("summary", "")).strip()

@@ -146,6 +146,24 @@ user data clearly requires another language for customer-facing phrases.{market}
 """
 
 
+def retention_language_instruction(
+    locale: str | None,
+    *,
+    market_context: str | None = None,
+) -> str:
+    code = normalize_ui_locale(locale)
+    lang = LANGUAGE_NAMES.get(code, "English")
+    market = _market_context_suffix(market_context)
+    lock = _language_lock(code)
+    extra = ""
+    if code == "ar":
+        extra = "\nNever respond in French even if market context describes a French or European market."
+    return f"""
+Language: Write the "title" and "detail" values in {lang}.{market}{lock}
+Keep the JSON keys "title" and "detail" in English.{extra}
+"""
+
+
 def draft_language_instruction(
     locale: str | None,
     *,

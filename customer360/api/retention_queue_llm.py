@@ -11,15 +11,16 @@ from typing import Any
 
 from customer360.actions.draft import classify_recommendation
 from customer360.agent.locale import (
-    insight_language_instruction,
     normalize_ui_locale,
     resolve_llm_locale,
+    retention_language_instruction,
 )
 from customer360.territory_runtime import llm_market_context
 from customer360.api.sse import sse_event
 from customer360.insights.context import load_customer_context
 from customer360.llm.errors import LLMError
-from customer360.llm.router import is_llm_configured, stream_text_chunks
+from customer360.llm.response_text import clean_model_text, extract_json_object, preview
+from customer360.llm.router import invoke_text, is_llm_configured, stream_text_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +38,15 @@ Avoid generic boilerplate not tied to this customer's data.
 - `title`: max 52 characters — crisp action headline.
 - `detail`: max 130 characters — one sentence: channel + why now for this customer.
 
-Respond with **one JSON object only** (no markdown fences):
+Respond with **one JSON object only** — no reasoning, no markdown fences, no text before or after:
 { "title": "...", "detail": "..." }"""
+
+REPAIR_SUFFIX = (
+    "\n\n---\nYour previous reply could not be parsed. Reply again with ONE JSON object only, "
+    'exactly {"title": "...", "detail": "..."} — no reasoning, no markdown, no other keys.'
+)
+
+_STRING_FIELD = r'"{key}"\s*:\s*"((?:[^"\\]|\\.)*)'
 
 
 def _clamp(text: str, max_len: int) -> str:
@@ -78,18 +86,28 @@ def compact_snapshot(conn: sqlite3.Connection, customer_id: int) -> dict[str, An
     }
 
 
-def parse_single_action_json(raw: str, customer_id: int) -> dict:
-    stripped = raw.strip()
-    if stripped.startswith("```"):
-        stripped = re.sub(r"^```(?:json)?\s*", "", stripped)
-        stripped = re.sub(r"\s*```$", "", stripped)
-    try:
-        data = json.loads(stripped)
-    except json.JSONDecodeError:
-        match = re.search(r"\{[\s\S]*\}", stripped)
+def _salvage_fields(text: str) -> dict[str, str] | None:
+    """Recover title/detail from JSON cut off by the token limit."""
+    found: dict[str, str] = {}
+    for key in ("title", "detail"):
+        match = re.search(_STRING_FIELD.format(key=key), text)
         if not match:
-            raise ValueError("Model did not return JSON")
-        data = json.loads(match.group(0))
+            return None
+        try:
+            found[key] = json.loads(f'"{match.group(1)}"')
+        except json.JSONDecodeError:
+            found[key] = match.group(1)
+    return found
+
+
+def parse_single_action_json(raw: str, customer_id: int) -> dict:
+    try:
+        data = extract_json_object(raw)
+    except ValueError:
+        salvaged = _salvage_fields(clean_model_text(raw))
+        if salvaged is None:
+            raise
+        data = salvaged
 
     title = _clamp(str(data.get("title") or "").strip(), MAX_TITLE_LEN)
     detail = _clamp(str(data.get("detail") or "").strip(), MAX_DETAIL_LEN)
@@ -135,7 +153,7 @@ def stream_retention_action_events(
     )
 
     lang = normalize_ui_locale(llm_locale)
-    system = SYSTEM_PROMPT_BASE + insight_language_instruction(
+    system = SYSTEM_PROMPT_BASE + retention_language_instruction(
         llm_locale,
         market_context=llm_market_context(conn),
     )
@@ -146,22 +164,43 @@ def stream_retention_action_events(
     )
 
     buffer: list[str] = []
+    raw = ""
     try:
-        for piece in stream_text_chunks(
-            system_prompt=system,
-            user_prompt=user,
-            json_mode=True,
-        ):
-            buffer.append(piece)
-            yield sse_event(
-                "delta",
-                {"customer_id": customer_id, "text": piece},
+        try:
+            for piece in stream_text_chunks(
+                system_prompt=system,
+                user_prompt=user,
+                json_mode=True,
+            ):
+                buffer.append(piece)
+                yield sse_event(
+                    "delta",
+                    {"customer_id": customer_id, "text": piece},
+                )
+            raw = "".join(buffer)
+            done = parse_single_action_json(raw, customer_id)
+        except (LLMError, ValueError) as stream_exc:
+            logger.info(
+                "Retention stream unparseable for %s (%s); raw=%r; retrying without stream",
+                customer_id,
+                stream_exc,
+                preview("".join(buffer)),
             )
-        raw = "".join(buffer)
-        done = parse_single_action_json(raw, customer_id)
+            raw = ""
+            raw, _model = invoke_text(
+                system_prompt=system,
+                user_prompt=user + REPAIR_SUFFIX,
+                json_mode=True,
+            )
+            done = parse_single_action_json(raw, customer_id)
         yield sse_event("done", done)
     except (LLMError, ValueError) as exc:
-        logger.warning("Retention stream failed for %s: %s", customer_id, exc)
+        logger.warning(
+            "Retention stream failed for %s: %s; raw=%r",
+            customer_id,
+            exc,
+            preview(raw),
+        )
         yield sse_event(
             "error",
             {"customer_id": customer_id, "detail": str(exc)},
