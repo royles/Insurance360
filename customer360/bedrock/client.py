@@ -110,8 +110,13 @@ def _format_anthropic_body(
 
 def _parse_anthropic_response(response_body: dict[str, Any]) -> str:
     content = response_body.get("content", [])
-    if content and isinstance(content[0], dict):
-        return str(content[0].get("text", ""))
+    if content and isinstance(content, list):
+        texts = [
+            str(block.get("text", ""))
+            for block in content
+            if isinstance(block, dict) and block.get("type", "text") == "text"
+        ]
+        return "".join(texts)
     return json.dumps(response_body)
 
 

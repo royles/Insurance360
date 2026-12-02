@@ -6,6 +6,7 @@ import json
 import re
 
 from customer360.agent.locale import draft_language_instruction
+from customer360.llm.response_text import strip_reasoning
 from customer360.llm.router import invoke_text
 
 ACTION_DRAFT_SYSTEM_BASE = """## Role
@@ -56,7 +57,7 @@ def build_draft_system_prompt(
 
 def _load_first_json_object(text: str) -> dict:
     """Parse the first JSON object; tolerate trailing prose or a second JSON blob."""
-    stripped = text.strip()
+    stripped = strip_reasoning(text)
     if stripped.startswith("```"):
         stripped = re.sub(r"^```(?:json)?\s*", "", stripped)
         stripped = re.sub(r"\s*```$", "", stripped.strip())
