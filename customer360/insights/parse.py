@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 
-from customer360.llm.response_text import extract_json_object
+from customer360.agent.json_parse import load_first_json_object
 
 
 def parse_insight_json(text: str) -> dict:
-    data = extract_json_object(text)
+    data = load_first_json_object(text)
 
     preamble = str(data.get("preamble", "")).strip()
     summary = str(data.get("summary", "")).strip()

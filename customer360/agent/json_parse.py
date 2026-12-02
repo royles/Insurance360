@@ -6,11 +6,9 @@ import json
 import re
 from typing import Any
 
-from customer360.llm.response_text import strip_reasoning
-
 
 def _strip_markdown_fences(text: str) -> str:
-    stripped = strip_reasoning(text)
+    stripped = text.strip()
     if stripped.startswith("```"):
         stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
         stripped = re.sub(r"\s*```\s*$", "", stripped)

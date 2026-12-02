@@ -47,6 +47,12 @@ def _message_text(message: dict[str, Any]) -> str:
     return str(content)
 
 
+def _reasoning_text(message: dict[str, Any]) -> str:
+    # Reasoning models on vLLM-style servers can return the whole answer here
+    # (notably with response_format) and leave ``content`` empty.
+    return str(message.get("reasoning_content") or message.get("reasoning") or "")
+
+
 def _post_chat_completion(
     *,
     url: str,
@@ -138,9 +144,13 @@ def invoke_openai_compatible_text(
     if not choices:
         raise LLMError("PrivateAI API returned no choices", status_code=502)
     message = choices[0].get("message") or {}
-    text = _message_text(message)
+    text = _message_text(message) or _reasoning_text(message)
     if not text.strip():
-        raise LLMError("PrivateAI API returned empty content", status_code=502)
+        raise LLMError(
+            "PrivateAI API returned empty content "
+            f"(finish_reason={choices[0].get('finish_reason')})",
+            status_code=502,
+        )
     return text, model
 
 
@@ -181,6 +191,8 @@ def stream_openai_compatible_text(
         payload = json.dumps(request_body).encode("utf-8")
         last_exc: LLMError | None = None
         for attempt in range(_MAX_HTTP_ATTEMPTS):
+            content_seen = False
+            reasoning: list[str] = []
             request = urllib.request.Request(
                 url,
                 data=payload,
@@ -211,13 +223,18 @@ def stream_openai_compatible_text(
                         if not choices:
                             continue
                         delta = choices[0].get("delta") or {}
+                        reasoning.append(_reasoning_text(delta))
                         piece = delta.get("content")
                         if isinstance(piece, list):
                             for block in piece:
                                 if isinstance(block, dict) and block.get("text"):
+                                    content_seen = True
                                     yield str(block["text"])
                         elif piece:
+                            content_seen = True
                             yield str(piece)
+                if not content_seen and "".join(reasoning).strip():
+                    yield "".join(reasoning)
                 return
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")[:500]
