@@ -47,10 +47,53 @@ def _message_text(message: dict[str, Any]) -> str:
     return str(content)
 
 
-def _reasoning_text(message: dict[str, Any]) -> str:
-    # Reasoning models on vLLM-style servers can return the whole answer here
-    # (notably with response_format) and leave ``content`` empty.
-    return str(message.get("reasoning_content") or message.get("reasoning") or "")
+# Reasoning models (e.g. Nemotron 3, Qwen3) think by default and spend max_tokens
+# before answering; enable_thinking=false turns that off in their chat template.
+_NO_THINKING = {"enable_thinking": False}
+_OPTIONAL_PARAMS = ("response_format", "chat_template_kwargs")
+
+
+def _request_body(
+    cfg: LlmProviderConfig,
+    model: str,
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    json_mode: bool,
+    stream: bool,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "max_tokens": cfg.bedrock_max_tokens or 900,
+        "temperature": cfg.bedrock_temperature if cfg.bedrock_temperature is not None else 0.35,
+        "chat_template_kwargs": _NO_THINKING,
+    }
+    if stream:
+        body["stream"] = True
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    return body
+
+
+def _rejects_optional_params(exc: LLMError) -> bool:
+    text = str(exc)
+    return "(400)" in text or "(422)" in text or any(p in text for p in _OPTIONAL_PARAMS)
+
+
+def _without_optional_params(body: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in body.items() if k not in _OPTIONAL_PARAMS}
+
+
+def _no_answer_error(finish_reason: Any) -> LLMError:
+    hint = " (token limit reached; raise max tokens)" if finish_reason == "length" else ""
+    return LLMError(
+        f"PrivateAI model returned no answer, finish_reason={finish_reason}{hint}",
+        status_code=502,
+    )
 
 
 def _post_chat_completion(
@@ -113,44 +156,25 @@ def invoke_openai_compatible_text(
     if not base or not model or not token:
         raise LLMError("PrivateAI provider is not fully configured", status_code=503)
 
-    max_tokens = cfg.bedrock_max_tokens or 900
-    temperature = cfg.bedrock_temperature if cfg.bedrock_temperature is not None else 0.35
-
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-    }
+    body = _request_body(
+        cfg, model, system_prompt=system_prompt, user_prompt=user_prompt,
+        json_mode=json_mode, stream=False,
+    )
     url = _chat_completions_url(base)
-    payload: dict[str, Any]
-    if json_mode:
-        body_with_json = {**body, "response_format": {"type": "json_object"}}
-        try:
-            payload = _post_chat_completion(url=url, token=token, body=body_with_json)
-        except LLMError as exc:
-            if "response_format" in str(exc).lower() or exc.status_code == 400:
-                logger.info("PrivateAI json_mode unsupported, retrying without response_format")
-                payload = _post_chat_completion(url=url, token=token, body=body)
-            else:
-                raise
-    else:
+    try:
         payload = _post_chat_completion(url=url, token=token, body=body)
+    except LLMError as exc:
+        if not _rejects_optional_params(exc):
+            raise
+        logger.info("PrivateAI rejected optional params, retrying without %s", _OPTIONAL_PARAMS)
+        payload = _post_chat_completion(url=url, token=token, body=_without_optional_params(body))
 
     choices = payload.get("choices") or []
     if not choices:
         raise LLMError("PrivateAI API returned no choices", status_code=502)
-    message = choices[0].get("message") or {}
-    text = _message_text(message) or _reasoning_text(message)
+    text = _message_text(choices[0].get("message") or {})
     if not text.strip():
-        raise LLMError(
-            "PrivateAI API returned empty content "
-            f"(finish_reason={choices[0].get('finish_reason')})",
-            status_code=502,
-        )
+        raise _no_answer_error(choices[0].get("finish_reason"))
     return text, model
 
 
@@ -169,30 +193,16 @@ def stream_openai_compatible_text(
     if not base or not model or not token:
         raise LLMError("PrivateAI provider is not fully configured", status_code=503)
 
-    max_tokens = cfg.bedrock_max_tokens or 900
-    temperature = cfg.bedrock_temperature if cfg.bedrock_temperature is not None else 0.35
-
-    body: dict[str, Any] = {
-        "model": model,
-        "stream": True,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-    }
-    if json_mode:
-        body["response_format"] = {"type": "json_object"}
-
+    body = _request_body(
+        cfg, model, system_prompt=system_prompt, user_prompt=user_prompt,
+        json_mode=json_mode, stream=True,
+    )
     url = _chat_completions_url(base)
 
     def _read_stream(request_body: dict[str, Any]) -> Iterator[str]:
         payload = json.dumps(request_body).encode("utf-8")
         last_exc: LLMError | None = None
         for attempt in range(_MAX_HTTP_ATTEMPTS):
-            content_seen = False
-            reasoning: list[str] = []
             request = urllib.request.Request(
                 url,
                 data=payload,
@@ -203,6 +213,8 @@ def stream_openai_compatible_text(
                 },
                 method="POST",
             )
+            content_seen = False
+            finish_reason = None
             try:
                 with urllib.request.urlopen(request, timeout=300) as resp:
                     while True:
@@ -222,20 +234,11 @@ def stream_openai_compatible_text(
                         choices = chunk.get("choices") or []
                         if not choices:
                             continue
-                        delta = choices[0].get("delta") or {}
-                        reasoning.append(_reasoning_text(delta))
-                        piece = delta.get("content")
-                        if isinstance(piece, list):
-                            for block in piece:
-                                if isinstance(block, dict) and block.get("text"):
-                                    content_seen = True
-                                    yield str(block["text"])
-                        elif piece:
+                        finish_reason = choices[0].get("finish_reason") or finish_reason
+                        piece = _message_text(choices[0].get("delta") or {})
+                        if piece:
                             content_seen = True
-                            yield str(piece)
-                if not content_seen and "".join(reasoning).strip():
-                    yield "".join(reasoning)
-                return
+                            yield piece
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")[:500]
                 logger.error("OpenAI-compatible stream HTTP %s: %s", exc.code, detail)
@@ -257,18 +260,19 @@ def stream_openai_compatible_text(
                     time.sleep(0.6 * (2**attempt))
                     continue
                 raise last_exc from exc
+            if not content_seen:
+                raise _no_answer_error(finish_reason)
+            return
         if last_exc:
             raise last_exc
 
     try:
         yield from _read_stream(body)
     except LLMError as exc:
-        if json_mode and ("response_format" in str(exc).lower() or exc.status_code == 400):
-            logger.info("PrivateAI stream json_mode unsupported, retrying without response_format")
-            body_no_json = {k: v for k, v in body.items() if k != "response_format"}
-            yield from _read_stream(body_no_json)
-        else:
+        if not _rejects_optional_params(exc):
             raise
+        logger.info("PrivateAI stream rejected optional params, retrying without %s", _OPTIONAL_PARAMS)
+        yield from _read_stream(_without_optional_params(body))
 
 
 def test_openai_compatible(config: LlmProviderConfig | None = None) -> dict[str, Any]:

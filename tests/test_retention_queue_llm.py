@@ -17,6 +17,7 @@ from customer360.api.retention_queue_llm import (
     stream_retention_action_events,
 )
 from customer360.llm import openai_compatible
+from customer360.llm.errors import LLMError
 from customer360.llm_provider import LlmProviderConfig
 
 ACTION = {"title": "Call Ana", "detail": "Phone her today."}
@@ -61,51 +62,81 @@ class _FakeResponse(io.BytesIO):
         return False
 
 
-def test_privateai_stream_uses_reasoning_content_when_content_empty(
+def _sse(deltas: list[dict], finish_reason: str | None = None) -> bytes:
+    chunks = [{"choices": [{"delta": d}]} for d in deltas]
+    if finish_reason:
+        chunks.append({"choices": [{"delta": {}, "finish_reason": finish_reason}]})
+    body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+    return body.encode()
+
+
+def _capture_stream_requests(monkeypatch: pytest.MonkeyPatch, responses: list) -> list[dict]:
+    sent: list[dict] = []
+
+    def fake_urlopen(request, **_):
+        sent.append(json.loads(request.data))
+        result = responses.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return _FakeResponse(result)
+
+    monkeypatch.setattr(openai_compatible.urllib.request, "urlopen", fake_urlopen)
+    return sent
+
+
+def _stream(**kwargs) -> str:
+    return "".join(
+        openai_compatible.stream_openai_compatible_text(
+            system_prompt="s", user_prompt="u", config=PRIVATEAI, **kwargs
+        )
+    )
+
+
+def test_privateai_disables_thinking_and_requests_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    deltas = [{"reasoning_content": json.dumps(ACTION)[:10]}, {"reasoning_content": json.dumps(ACTION)[10:]}]
-    body = "".join(
-        f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n" for d in deltas
-    ) + "data: [DONE]\n\n"
-    monkeypatch.setattr(
-        openai_compatible.urllib.request,
-        "urlopen",
-        lambda *a, **k: _FakeResponse(body.encode()),
+    sent = _capture_stream_requests(
+        monkeypatch,
+        [_sse([{"reasoning_content": "short plan"}, {"content": json.dumps(ACTION)}])],
     )
-    text = "".join(
-        openai_compatible.stream_openai_compatible_text(
+    assert json.loads(_stream(json_mode=True)) == ACTION
+    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert sent[0]["response_format"] == {"type": "json_object"}
+
+
+def test_privateai_stream_never_returns_reasoning_as_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _capture_stream_requests(
+        monkeypatch,
+        [_sse([{"reasoning_content": "We need to produce a JSON object"}], "length")],
+    )
+    with pytest.raises(LLMError, match="finish_reason=length"):
+        _stream(json_mode=True)
+
+
+def test_privateai_retries_without_optional_params_on_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rejected = openai_compatible.urllib.error.HTTPError(
+        "http://llm.local", 400, "Bad Request", {}, io.BytesIO(b"Unrecognized request argument: chat_template_kwargs")
+    )
+    sent = _capture_stream_requests(monkeypatch, [rejected, _sse([{"content": json.dumps(ACTION)}])])
+    assert json.loads(_stream(json_mode=True)) == ACTION
+    assert "chat_template_kwargs" not in sent[1] and "response_format" not in sent[1]
+
+
+def test_privateai_invoke_reports_missing_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "choices": [
+            {"message": {"content": None, "reasoning": "We need to"}, "finish_reason": "length"}
+        ]
+    }
+    monkeypatch.setattr(openai_compatible, "_post_chat_completion", lambda **_: payload)
+    with pytest.raises(LLMError, match="raise max tokens"):
+        openai_compatible.invoke_openai_compatible_text(
             system_prompt="s", user_prompt="u", config=PRIVATEAI, json_mode=True
         )
-    )
-    assert json.loads(text) == ACTION
-
-
-def test_privateai_stream_prefers_content_over_reasoning(monkeypatch: pytest.MonkeyPatch) -> None:
-    deltas = [{"reasoning_content": "thinking"}, {"content": json.dumps(ACTION)}]
-    body = "".join(f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n" for d in deltas)
-    monkeypatch.setattr(
-        openai_compatible.urllib.request,
-        "urlopen",
-        lambda *a, **k: _FakeResponse(body.encode()),
-    )
-    text = "".join(
-        openai_compatible.stream_openai_compatible_text(
-            system_prompt="s", user_prompt="u", config=PRIVATEAI
-        )
-    )
-    assert json.loads(text) == ACTION
-
-
-def test_privateai_invoke_uses_reasoning_field_when_content_empty(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payload = {"choices": [{"message": {"content": None, "reasoning": json.dumps(ACTION)}}]}
-    monkeypatch.setattr(openai_compatible, "_post_chat_completion", lambda **_: payload)
-    text, _model = openai_compatible.invoke_openai_compatible_text(
-        system_prompt="s", user_prompt="u", config=PRIVATEAI, json_mode=True
-    )
-    assert json.loads(text) == ACTION
 
 
 def _first_customer_id(conn: sqlite3.Connection) -> int:
